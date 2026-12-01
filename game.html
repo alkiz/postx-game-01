@@ -1,0 +1,732 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Sushi Cat Chef — Night Diner on the Shadowy Pier</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #0b1030; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; width: 100vw; height: 100vh; object-fit: contain; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="game" width="1080" height="1920"></canvas>
+<script>
+'use strict';
+/*
+ * Sushi Cat Chef — a tiny browser game built from ONE prompt:
+ * "Build a tiny browser game: at a night diner on a shadowy pier, a cat chef
+ *  catches falling sushi on a tray — arrow keys or touch to move, 60 seconds,
+ *  3 lives, combo bonus. One file, bright, juicy, fun."
+ *
+ * Single file, vanilla JS, no libraries, no network. Deterministic:
+ * mulberry32 seeded RNG + fixed 1/60s timestep. window.__step() advances one
+ * tick so two runs with the same seed and the same inputs hash identically.
+ */
+
+const W = 1080, H = 1920;
+const TRAY_Y = 1660;          // the tray line: sushi caught here
+const FLOOR_Y = 1780;         // pier planks: a good sushi hitting here costs a life
+const GAME_SECONDS = 60;
+const STEP = 1 / 60;
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+// ---- deterministic RNG (mulberry32) ----
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// ---- FNV-1a hash of the visible state (determinism check) ----
+function stateHash(s) {
+  let h = 0x811c9dc5;
+  const mix = (n) => { h ^= (n | 0) & 0xff; h = Math.imul(h, 0x01000193); };
+  const mixStr = (str) => { for (let i = 0; i < str.length; i++) mix(str.charCodeAt(i)); };
+  mix(s.tick); mix(s.score); mix(s.lives); mix(Math.round(s.timeLeft * 1000));
+  mix(Math.round(s.catX)); mix(s.combo);
+  for (const it of s.items) {
+    mix(Math.round(it.x)); mix(Math.round(it.y)); mixStr(it.kind); mix(Math.round(it.vy));
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+const KINDS = [
+  { kind: 'salmon',  color: '#ff7a59', top: '#ff9d7a', weight: 30, pts: 10 },
+  { kind: 'tuna',    color: '#e5484d', top: '#ff6b6b', weight: 25, pts: 10 },
+  { kind: 'tamago',  color: '#ffc53d', top: '#ffd97a', weight: 20, pts: 10 },
+  { kind: 'shrimp',  color: '#ff8fa3', top: '#ffb3c1', weight: 15, pts: 15 },
+  { kind: 'rotten',  color: '#7a8b6f', top: '#93a184', weight: 10, pts: 0  }, // avoid!
+];
+
+function pickKind(rng) {
+  let total = 0;
+  for (const k of KINDS) total += k.weight;
+  let r = rng() * total;
+  for (const k of KINDS) { r -= k.weight; if (r <= 0) return k; }
+  return KINDS[0];
+}
+
+function newState(seed) {
+  return {
+    phase: 'menu',            // 'menu' | 'playing' | 'over'
+    tick: 0,
+    seed: seed >>> 0,
+    rng: mulberry32(seed),
+    catX: W / 2,
+    catDir: 0,                // -1 left, 0 still, 1 right (set by input each tick)
+    catVX: 0,
+    score: 0,
+    combo: 0,
+    bestCombo: 0,
+    lives: 3,
+    timeLeft: GAME_SECONDS,
+    items: [],
+    spawnIn: 30,              // ticks until next spawn
+    caught: 0,
+    missed: 0,
+    popups: [],               // floating "+10" texts
+    shake: 0,
+    flash: 0,                 // red flash on life lost
+    overReason: '',
+    stars: null,              // pre-generated star field (seeded, drawn once)
+  };
+}
+
+let S = newState(20261201);
+
+// Pre-generate the star field from its own seeded RNG so it never flickers.
+function buildStars() {
+  const r = mulberry32(777);
+  S.stars = [];
+  for (let i = 0; i < 130; i++) {
+    S.stars.push({ x: r() * W, y: r() * 900, r: 1 + r() * 2.6, tw: r() * Math.PI * 2 });
+  }
+}
+buildStars();
+
+function spawnItem(s) {
+  const kind = pickKind(s.rng);
+  const x = 70 + s.rng() * (W - 140);
+  const vy = 260 + s.rng() * 190 + Math.min(260, s.tick / 60 * 6); // faster as time passes
+  s.items.push({ kind: kind.kind, color: kind.color, top: kind.top, pts: kind.pts,
+                 x, y: -60, vy, rot: (s.rng() - 0.5) * 0.5, vr: (s.rng() - 0.5) * 0.02, wob: s.rng() * Math.PI * 2 });
+}
+
+function addPopup(s, x, y, text, color) {
+  s.popups.push({ x, y, text, color, life: 45 });
+}
+
+// One fixed-timestep tick. `dir` is -1 / 0 / 1 (keyboard or touch steering).
+function stepGame(s, dir) {
+  if (s.phase !== 'playing') return;
+  s.tick++;
+  s.timeLeft -= STEP;
+  if (s.timeLeft <= 0) { s.timeLeft = 0; endGame(s, 'Time!'); return; }
+
+  // --- cat movement: smooth accel, hard clamp to the pier ---
+  const SPEED = 980; // px per second
+  const target = dir * SPEED;
+  s.catVX += (target - s.catVX) * 0.35;
+  s.catX += s.catVX * STEP;
+  if (s.catX < 110) { s.catX = 110; s.catVX = 0; }
+  if (s.catX > W - 110) { s.catX = W - 110; s.catVX = 0; }
+
+  // --- spawn ---
+  s.spawnIn--;
+  if (s.spawnIn <= 0) {
+    spawnItem(s);
+    const base = Math.max(26, 62 - s.tick / 60 * 0.9); // spawns get denser
+    s.spawnIn = Math.round(base * (0.7 + s.rng() * 0.6));
+  }
+
+  // --- falling sushi ---
+  for (let i = s.items.length - 1; i >= 0; i--) {
+    const it = s.items[i];
+    it.y += it.vy * STEP;
+    it.rot += it.vr;
+    it.wob += 0.08;
+    const wobX = Math.sin(it.wob) * 14;
+
+    if (it.y >= TRAY_Y - 30 && it.y <= TRAY_Y + 46) {
+      if (Math.abs((it.x + wobX) - s.catX) < 150) {
+        // caught on the tray
+        if (it.kind === 'rotten') {
+          s.lives--;
+          s.combo = 0;
+          s.flash = 18;
+          s.shake = 14;
+          addPopup(s, s.catX, TRAY_Y - 130, 'YUCK! -1 LIFE', '#ff5d5d');
+          if (s.lives <= 0) { s.items.splice(i, 1); endGame(s, 'Too much rotten sushi!'); return; }
+        } else {
+          s.combo++;
+          if (s.combo > s.bestCombo) s.bestCombo = s.combo;
+          const mult = Math.min(s.combo, 8);
+          const pts = it.pts * mult;
+          s.score += pts;
+          s.caught++;
+          addPopup(s, it.x, TRAY_Y - 120, '+' + pts + (mult > 1 ? '  x' + mult : ''), '#ffe066');
+        }
+        s.items.splice(i, 1);
+        continue;
+      }
+    }
+    if (it.y > FLOOR_Y) {
+      if (it.kind !== 'rotten') {
+        s.lives--;
+        s.combo = 0;
+        s.missed++;
+        s.flash = 18;
+        s.shake = 14;
+        addPopup(s, it.x, FLOOR_Y - 90, 'MISSED!', '#ff5d5d');
+        if (s.lives <= 0) { s.items.splice(i, 1); endGame(s, 'The sushi hit the pier!'); return; }
+      }
+      s.items.splice(i, 1);
+    }
+  }
+
+  for (let i = s.popups.length - 1; i >= 0; i--) {
+    const p = s.popups[i];
+    p.y -= 1.6; p.life--;
+    if (p.life <= 0) s.popups.splice(i, 1);
+  }
+  if (s.shake > 0) s.shake *= 0.86;
+  if (s.flash > 0) s.flash--;
+}
+
+function endGame(s, reason) {
+  s.phase = 'over';
+  s.overReason = reason;
+}
+
+function startGame(seed) {
+  S = newState(seed === undefined ? (Date.now() % 2147483647) : seed);
+  S.phase = 'playing';
+  buildStarsFor(S);
+}
+
+function buildStarsFor(s) {
+  const r = mulberry32(777);
+  s.stars = [];
+  for (let i = 0; i < 130; i++) {
+    s.stars.push({ x: r() * W, y: r() * 900, r: 1 + r() * 2.6, tw: r() * Math.PI * 2 });
+  }
+}
+
+// ---- input ----
+let keys = {};
+let pointerX = null;
+let halted = false;   // test hook: freeze the rAF loop so __step() drives ticks
+let autoplay = false; // demo hook: the cat steers itself (video recording only)
+
+function currentDir() {
+  if (autoplay && S.phase === 'playing') return autoDir();
+  if (pointerX !== null) {
+    const d = pointerX - S.catX;
+    if (Math.abs(d) < 12) return 0;
+    return d > 0 ? 1 : -1;
+  }
+  const l = keys['ArrowLeft'] || keys['a'] || keys['A'];
+  const r = keys['ArrowRight'] || keys['d'] || keys['D'];
+  return (r ? 1 : 0) - (l ? 1 : 0);
+}
+
+// Steer toward the good sushi we can actually reach in time: pick the item
+// whose fall-to-tray time plus our travel time is smallest; dodge rotten
+// sushi hovering over the tray.
+function autoDir() {
+  let best = null, bestCost = Infinity;
+  for (const it of S.items) {
+    if (it.kind === 'rotten') continue;
+    const tFall = (TRAY_Y - it.y) / it.vy;
+    const tMove = Math.abs(it.x - S.catX) / 980;
+    const cost = tFall + tMove * 0.5;
+    if (cost < bestCost) { bestCost = cost; best = it; }
+  }
+  // dodge: a rotten piece about to land on us
+  for (const it of S.items) {
+    if (it.kind === 'rotten' && it.y > TRAY_Y - 320 && Math.abs(it.x - S.catX) < 130) {
+      return it.x < S.catX ? 1 : -1;
+    }
+  }
+  if (!best) return 0;
+  const d = best.x - S.catX;
+  if (Math.abs(d) < 14) return 0;
+  return d > 0 ? 1 : -1;
+}
+
+window.addEventListener('keydown', (e) => {
+  keys[e.key] = true;
+  if (e.key === ' ' || e.key === 'Enter') {
+    e.preventDefault();
+    if (S.phase !== 'playing') startGame();
+  }
+  if ((e.key === 'r' || e.key === 'R') && S.phase === 'over') startGame();
+  if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) e.preventDefault();
+});
+window.addEventListener('keyup', (e) => { keys[e.key] = false; });
+canvas.addEventListener('pointerdown', (e) => {
+  const rect = canvas.getBoundingClientRect();
+  pointerX = (e.clientX - rect.left) * (W / rect.width);
+  if (S.phase !== 'playing') startGame();
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (pointerX === null) return;
+  const rect = canvas.getBoundingClientRect();
+  pointerX = (e.clientX - rect.left) * (W / rect.width);
+});
+canvas.addEventListener('pointerup', () => { pointerX = null; });
+canvas.addEventListener('pointercancel', () => { pointerX = null; });
+
+// ---- test / demo hooks (used by the playtest and the video recording) ----
+window.__start = (seed) => startGame(seed);
+window.__step = (dir) => { stepGame(S, dir === undefined ? currentDir() : dir); };
+window.__state = () => ({ phase: S.phase, tick: S.tick, score: S.score, lives: S.lives,
+  timeLeft: +S.timeLeft.toFixed(2), catX: Math.round(S.catX), combo: S.combo,
+  caught: S.caught, missed: S.missed, items: S.items.length });
+window.__hash = () => stateHash(S);
+window.__halt = (v) => { halted = v; };
+window.__autoplay = (v) => { autoplay = v; };
+window.__debugTime = (t) => { S.timeLeft = t; };
+
+// ---- main loop: fixed timestep, render every frame ----
+let last = performance.now();
+let acc = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (halted) { draw(); return; }
+  let dt = (now - last) / 1000;
+  last = now;
+  if (dt > 0.25) dt = 0.25;
+  acc += dt;
+  let n = 0;
+  while (acc >= STEP && n < 5) {
+    stepGame(S, currentDir());
+    acc -= STEP;
+    n++;
+  }
+  draw();
+}
+requestAnimationFrame(frame);
+
+// ============================ DRAWING ============================
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function draw() {
+  ctx.save();
+  if (S.shake > 0.5) ctx.translate((Math.random() - 0.5) * S.shake, (Math.random() - 0.5) * S.shake);
+
+  // night sky
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#0b1030');
+  sky.addColorStop(0.45, '#1b2a5e');
+  sky.addColorStop(0.75, '#3b2a63');
+  sky.addColorStop(1, '#120e2e');
+  ctx.fillStyle = sky;
+  ctx.fillRect(-20, -20, W + 40, H + 40);
+
+  // stars
+  const t = performance.now() / 1000;
+  for (const st of S.stars) {
+    ctx.globalAlpha = 0.35 + 0.65 * Math.abs(Math.sin(t * 0.8 + st.tw));
+    ctx.fillStyle = '#fff8d6';
+    ctx.beginPath();
+    ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // moon
+  ctx.fillStyle = '#fff3c4';
+  ctx.beginPath(); ctx.arc(880, 210, 92, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#f5e3a0';
+  ctx.beginPath(); ctx.arc(852, 190, 16, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(905, 235, 11, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(870, 250, 8, 0, Math.PI * 2); ctx.fill();
+
+  // distant sea + pier silhouette
+  ctx.fillStyle = '#0e1a3d';
+  ctx.fillRect(0, 1080, W, 300);
+  ctx.strokeStyle = 'rgba(140,180,255,0.25)';
+  ctx.lineWidth = 3;
+  for (let i = 0; i < 5; i++) {
+    ctx.beginPath();
+    const y = 1120 + i * 52;
+    for (let x = 0; x <= W; x += 40) ctx.lineTo(x, y + Math.sin(x / 90 + t + i) * 6);
+    ctx.stroke();
+  }
+
+  // diner awning (top)
+  // falling sushi (drawn before the awning/sign so pieces emerge from under it)
+  for (const it of S.items) drawSushi(it);
+  drawAwning();
+  // hanging lanterns + string lights
+  drawLanterns(t);
+
+  // pier planks (floor)
+  drawPier();
+
+  // cat chef + tray
+  drawCat(t);
+
+  // popups
+  ctx.textAlign = 'center';
+  for (const p of S.popups) {
+    ctx.globalAlpha = Math.min(1, p.life / 20);
+    ctx.font = '900 54px "Arial Black", sans-serif';
+    ctx.lineWidth = 8; ctx.strokeStyle = '#191419';
+    ctx.strokeText(p.text, p.x, p.y);
+    ctx.fillStyle = p.color;
+    ctx.fillText(p.text, p.x, p.y);
+  }
+  ctx.globalAlpha = 1;
+
+  drawHUD();
+
+  if (S.phase === 'menu') drawMenu(t);
+  if (S.phase === 'over') drawGameOver();
+
+  // red flash on damage
+  if (S.flash > 0) {
+    ctx.fillStyle = 'rgba(255,40,60,' + (S.flash / 18 * 0.22) + ')';
+    ctx.fillRect(0, 0, W, H);
+  }
+  ctx.restore();
+}
+
+function drawAwning() {
+  // diner roof band
+  ctx.fillStyle = '#c41c83';
+  ctx.fillRect(0, 0, W, 150);
+  ctx.fillStyle = '#191419';
+  ctx.fillRect(0, 150, W, 14);
+  // stripes
+  for (let x = 0; x < W; x += 120) {
+    ctx.fillStyle = '#fff3f8';
+    ctx.beginPath();
+    ctx.moveTo(x, 0); ctx.lineTo(x + 60, 0); ctx.lineTo(x + 60, 150); ctx.lineTo(x, 150);
+    ctx.closePath(); ctx.fill();
+  }
+  // scalloped edge
+  for (let x = 0; x < W; x += 120) {
+    ctx.fillStyle = (x / 120) % 2 === 0 ? '#c41c83' : '#fff3f8';
+    ctx.beginPath(); ctx.arc(x + 60, 164, 60, 0, Math.PI); ctx.fill();
+  }
+  // (no in-game sign: the make.fun brand badge sits top-left of the video
+  // over this area, and the menu screen already carries the title)
+}
+
+function drawLanterns(t) {
+  const posts = [90, 990];
+  for (const x of posts) {
+    ctx.strokeStyle = '#5a4632';
+    ctx.lineWidth = 14;
+    ctx.beginPath(); ctx.moveTo(x, 420); ctx.lineTo(x, 1080); ctx.stroke();
+  }
+  // string lights between posts
+  ctx.strokeStyle = 'rgba(255,220,120,0.5)';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(90, 430);
+  ctx.quadraticCurveTo(540, 560, 990, 430);
+  ctx.stroke();
+  for (let i = 1; i < 9; i++) {
+    const u = i / 9;
+    const x = 90 + (990 - 90) * u;
+    const y = 430 + (560 - 430) * 2 * u * (1 - u) * 2 - 0;
+    const yy = 430 + Math.sin(u * Math.PI) * 90;
+    const glow = 0.6 + 0.4 * Math.sin(t * 3 + i * 1.7);
+    ctx.fillStyle = i % 2 ? 'rgba(255,214,102,' + glow + ')' : 'rgba(255,120,180,' + glow + ')';
+    ctx.beginPath(); ctx.arc(x, yy, 13, 0, Math.PI * 2); ctx.fill();
+  }
+  // paper lanterns on the posts
+  for (const x of posts) {
+    const sway = Math.sin(t * 1.2 + x) * 6;
+    ctx.fillStyle = '#ff5d73';
+    ctx.beginPath(); ctx.ellipse(x + sway, 520, 52, 66, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ffd166';
+    ctx.beginPath(); ctx.ellipse(x + sway, 520, 52, 66, 0, -0.6, 0.6); ctx.fill();
+    ctx.fillStyle = '#191419';
+    ctx.fillRect(x + sway - 18, 448, 36, 12);
+    ctx.fillRect(x + sway - 18, 580, 36, 12);
+  }
+}
+
+function drawPier() {
+  // planks
+  for (let i = 0; i < 8; i++) {
+    ctx.fillStyle = i % 2 ? '#6b4a2f' : '#7d5a38';
+    ctx.fillRect(0, FLOOR_Y + i * 18, W, 18);
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.fillRect(0, FLOOR_Y + i * 18, W, 3);
+  }
+  // posts into the water
+  ctx.fillStyle = '#4a3220';
+  ctx.fillRect(60, FLOOR_Y, 46, 140);
+  ctx.fillRect(974, FLOOR_Y, 46, 140);
+}
+
+function drawSushi(it) {
+  ctx.save();
+  ctx.translate(it.x + Math.sin(it.wob) * 14, it.y);
+  ctx.rotate(it.rot);
+  const rotten = it.kind === 'rotten';
+  // shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.beginPath(); ctx.ellipse(0, 26, 52, 10, 0, 0, Math.PI * 2); ctx.fill();
+  // rice
+  ctx.fillStyle = rotten ? '#b9c4a8' : '#fff8ec';
+  rr(-52, -14, 104, 40, 12); ctx.fill();
+  ctx.strokeStyle = rotten ? '#6f7d5f' : '#e8d9b8';
+  ctx.lineWidth = 3; ctx.stroke();
+  // fish / topping
+  ctx.fillStyle = it.top;
+  rr(-56, -30, 112, 26, 12); ctx.fill();
+  // nori band for salmon/tuna
+  if (it.kind === 'salmon' || it.kind === 'tuna') {
+    ctx.fillStyle = '#1f4d2e';
+    ctx.fillRect(-12, -32, 24, 60);
+  }
+  if (it.kind === 'shrimp') {
+    ctx.strokeStyle = '#ff5d73'; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.arc(0, -18, 26, Math.PI * 1.1, Math.PI * 1.9); ctx.stroke();
+  }
+  if (rotten) {
+    // stink lines + flies
+    ctx.strokeStyle = '#5c7a4a'; ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(-30, -52); ctx.quadraticCurveTo(-36, -66, -28, -76);
+    ctx.moveTo(24, -52); ctx.quadraticCurveTo(30, -68, 22, -78);
+    ctx.stroke();
+    ctx.fillStyle = '#3a3a3a';
+    ctx.beginPath(); ctx.arc(40, -58, 5, 0, Math.PI * 2); ctx.fill();
+  }
+  // sparkle on fresh sushi
+  if (!rotten) {
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    ctx.beginPath(); ctx.arc(-34, -22, 4, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawCat(t) {
+  const x = S.catX;
+  const bob = S.phase === 'playing' ? Math.sin(t * 6) * 4 : 0;
+  const lean = Math.max(-0.12, Math.min(0.12, S.catVX * 0.00012));
+  ctx.save();
+  ctx.translate(x, TRAY_Y + 40 + bob);
+  ctx.rotate(lean);
+
+  // tail
+  ctx.strokeStyle = '#f59e42';
+  ctx.lineWidth = 26;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(-70, 60);
+  ctx.quadraticCurveTo(-140, 40, -130, -30 + Math.sin(t * 3) * 12);
+  ctx.stroke();
+
+  // body
+  ctx.fillStyle = '#f59e42';
+  ctx.beginPath(); ctx.ellipse(0, 30, 95, 85, 0, 0, Math.PI * 2); ctx.fill();
+  // belly
+  ctx.fillStyle = '#ffe8c9';
+  ctx.beginPath(); ctx.ellipse(0, 55, 58, 55, 0, 0, Math.PI * 2); ctx.fill();
+  // stripes
+  ctx.strokeStyle = '#d97b1e'; ctx.lineWidth = 10;
+  ctx.beginPath(); ctx.moveTo(-70, -10); ctx.lineTo(-40, 6); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-78, 30); ctx.lineTo(-48, 44); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(70, -10); ctx.lineTo(40, 6); ctx.stroke();
+
+  // head
+  ctx.fillStyle = '#f59e42';
+  ctx.beginPath(); ctx.arc(0, -78, 72, 0, Math.PI * 2); ctx.fill();
+  // ears
+  ctx.beginPath(); ctx.moveTo(-58, -118); ctx.lineTo(-78, -178); ctx.lineTo(-18, -138); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(58, -118); ctx.lineTo(78, -178); ctx.lineTo(18, -138); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#ff9db1';
+  ctx.beginPath(); ctx.moveTo(-54, -122); ctx.lineTo(-66, -158); ctx.lineTo(-28, -134); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(54, -122); ctx.lineTo(66, -158); ctx.lineTo(28, -134); ctx.closePath(); ctx.fill();
+  // face
+  ctx.fillStyle = '#191419';
+  const blink = (Math.sin(t * 0.7) > 0.97) ? 0.2 : 1;
+  ctx.beginPath(); ctx.ellipse(-26, -84, 9, 11 * blink, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(26, -84, 9, 11 * blink, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#ff8fa3';
+  ctx.beginPath(); ctx.moveTo(-8, -58); ctx.lineTo(8, -58); ctx.lineTo(0, -46); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = '#191419'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(0, -46); ctx.quadraticCurveTo(0, -34, -14, -34); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0, -46); ctx.quadraticCurveTo(0, -34, 14, -34); ctx.stroke();
+  // whiskers
+  ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(25,20,25,0.7)';
+  for (const s of [-1, 1]) {
+    ctx.beginPath(); ctx.moveTo(s * 52, -62); ctx.lineTo(s * 96, -70); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(s * 52, -52); ctx.lineTo(s * 96, -48); ctx.stroke();
+  }
+
+  // chef hat
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath(); ctx.arc(-34, -138, 30, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(0, -150, 34, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(34, -138, 30, 0, Math.PI * 2); ctx.fill();
+  ctx.fillRect(-62, -146, 124, 26);
+  ctx.fillStyle = '#e8e8e8';
+  ctx.fillRect(-62, -124, 124, 8);
+
+  // arms holding the tray up
+  ctx.strokeStyle = '#f59e42';
+  ctx.lineWidth = 24; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-72, 10); ctx.quadraticCurveTo(-110, -120, -84, -168); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(72, 10); ctx.quadraticCurveTo(110, -120, 84, -168); ctx.stroke();
+
+  // tray (silver platter above the head)
+  ctx.fillStyle = '#c9d1d9';
+  ctx.beginPath(); ctx.ellipse(0, -176, 150, 26, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#e8edf2';
+  ctx.beginPath(); ctx.ellipse(0, -182, 150, 22, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#8b98a5'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.ellipse(0, -182, 150, 22, 0, 0, Math.PI * 2); ctx.stroke();
+
+  ctx.restore();
+}
+
+function drawHUD() {
+  // score panel
+  ctx.fillStyle = 'rgba(10,10,30,0.55)';
+  rr(36, 500, 300, 120, 24); ctx.fill();
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#ffe066';
+  ctx.font = '900 56px "Arial Black", sans-serif';
+  ctx.fillText(String(S.score), 62, 600);
+  ctx.fillStyle = '#fff';
+  ctx.font = '700 28px sans-serif';
+  ctx.fillText('SCORE', 62, 536);
+
+  // timer (centre top)
+  ctx.fillStyle = 'rgba(10,10,30,0.55)';
+  rr(420, 500, 240, 120, 24); ctx.fill();
+  ctx.textAlign = 'center';
+  ctx.fillStyle = S.timeLeft <= 10 ? '#ff5d5d' : '#fff';
+  ctx.font = '900 56px "Arial Black", sans-serif';
+  ctx.fillText(Math.ceil(S.timeLeft) + 's', 540, 600);
+  ctx.fillStyle = '#fff';
+  ctx.font = '700 28px sans-serif';
+  ctx.fillText('TIME', 540, 536);
+
+  // lives (hearts)
+  ctx.fillStyle = 'rgba(10,10,30,0.55)';
+  rr(744, 500, 300, 120, 24); ctx.fill();
+  for (let i = 0; i < 3; i++) {
+    drawHeart(800 + i * 84, 560, 30, i < S.lives ? '#ff5d73' : 'rgba(255,255,255,0.25)');
+  }
+
+  // combo badge
+  if (S.combo >= 2 && S.phase === 'playing') {
+    ctx.fillStyle = '#c41c83';
+    rr(390, 650, 300, 84, 42); ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.font = '900 52px "Arial Black", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('COMBO x' + Math.min(S.combo, 8), 540, 712);
+  }
+}
+
+function drawHeart(x, y, s, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(x, y + s * 0.9);
+  ctx.bezierCurveTo(x - s * 1.2, y, x - s * 0.6, y - s, x, y - s * 0.35);
+  ctx.bezierCurveTo(x + s * 0.6, y - s, x + s * 1.2, y, x, y + s * 0.9);
+  ctx.fill();
+}
+
+function drawMenu(t) {
+  ctx.fillStyle = 'rgba(8,8,28,0.62)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffe066';
+  ctx.font = '900 120px "Arial Black", sans-serif';
+  ctx.fillText('SUSHI CAT', 540, 830);
+  ctx.fillStyle = '#ff8fc7';
+  ctx.font = '900 84px "Arial Black", sans-serif';
+  ctx.fillText('CHEF', 540, 930);
+  ctx.fillStyle = '#fff';
+  ctx.font = '700 40px sans-serif';
+  ctx.fillText('Night diner on a shadowy pier', 540, 1010);
+  ctx.font = '400 38px sans-serif';
+  ctx.fillStyle = '#cfe0ff';
+  ctx.fillText('Catch the falling sushi on your tray.', 540, 1090);
+  ctx.fillText('Dodge the rotten ones. 60 seconds. 3 lives.', 540, 1145);
+  ctx.fillText('Combo catches multiply your points!', 540, 1200);
+
+  // start button (pulsing)
+  const pulse = 1 + Math.sin(t * 4) * 0.04;
+  ctx.save();
+  ctx.translate(540, 1360);
+  ctx.scale(pulse, pulse);
+  ctx.fillStyle = '#c41c83';
+  rr(-260, -62, 520, 124, 62); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.font = '900 56px "Arial Black", sans-serif';
+  ctx.fillText('TAP TO PLAY', 0, 20);
+  ctx.restore();
+
+  ctx.fillStyle = '#9fb4e8';
+  ctx.font = '400 34px sans-serif';
+  ctx.fillText('← → arrow keys or drag to move', 540, 1560);
+  ctx.fillText('Built from ONE prompt by an AI agent', 540, 1620);
+}
+
+function drawGameOver() {
+  ctx.fillStyle = 'rgba(8,8,28,0.72)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffe066';
+  ctx.font = '900 110px "Arial Black", sans-serif';
+  ctx.fillText('GAME OVER', 540, 800);
+  ctx.fillStyle = '#fff';
+  ctx.font = '700 44px sans-serif';
+  ctx.fillText(S.overReason, 540, 880);
+  ctx.fillStyle = '#c41c83';
+  rr(290, 960, 500, 170, 28); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.font = '700 36px sans-serif';
+  ctx.fillText('FINAL SCORE', 540, 1015);
+  ctx.font = '900 96px "Arial Black", sans-serif';
+  ctx.fillText(String(S.score), 540, 1105);
+  ctx.fillStyle = '#cfe0ff';
+  ctx.font = '400 38px sans-serif';
+  ctx.fillText('Sushi caught: ' + S.caught + '   ·   Best combo: x' + Math.min(S.bestCombo, 8), 540, 1200);
+  ctx.fillText('Missed: ' + S.missed, 540, 1255);
+  const pulse = 1 + Math.sin(performance.now() / 250) * 0.04;
+  ctx.save();
+  ctx.translate(540, 1420);
+  ctx.scale(pulse, pulse);
+  ctx.fillStyle = '#fff';
+  rr(-260, -62, 520, 124, 62); ctx.fill();
+  ctx.fillStyle = '#191419';
+  ctx.font = '900 52px "Arial Black", sans-serif';
+  ctx.fillText('PLAY AGAIN', 0, 18);
+  ctx.restore();
+  ctx.fillStyle = '#9fb4e8';
+  ctx.font = '400 34px sans-serif';
+  ctx.fillText('press R or tap to restart', 540, 1600);
+}
+</script>
+</body>
+</html>
